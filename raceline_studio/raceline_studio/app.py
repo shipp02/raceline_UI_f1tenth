@@ -94,6 +94,29 @@ def _find_maps():
     maps.sort(key=lambda m: (not m["name"].endswith("/" + DEFAULT_MAP), m["name"]))
     return maps
 
+# ── Waypoint JSON ↔ numpy helpers (handle nullable friction column) ─────
+def _wps_from_json(data, min_friction=None):
+    """JSON [[x,y,yaw,speed,friction_or_null], ...] → numpy (N, ≥5) array.
+    None values become NaN; if min_friction given, NaN in col 4 is filled."""
+    if not data:
+        return np.zeros((0, 5))
+    rows = [[(np.nan if v is None else float(v)) for v in row] for row in data]
+    arr = np.array(rows, dtype=float)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    # Pad to 5 cols if legacy 4-col input
+    if arr.shape[1] == 4:
+        arr = np.hstack([arr, np.full((arr.shape[0], 1), np.nan)])
+    if min_friction is not None and arr.shape[1] >= 5:
+        nanmask = ~np.isfinite(arr[:, 4])
+        arr[nanmask, 4] = min_friction
+    return arr
+
+def _wps_to_json(arr):
+    """(N, ≥4) numpy → JSON-safe list, mapping NaN → None."""
+    return [[(float(v) if np.isfinite(v) else None) for v in row] for row in arr]
+
+
 def _find_csvs():
     """List CSVs from all waypoint roots, prefixed with their root name
     (e.g. 'pure_pursuit/race/foo.csv', 'mppi/mppi/sim/bar.csv')."""
@@ -106,22 +129,33 @@ def _find_csvs():
     return sorted(csvs)
 
 def _load_csv(rel_path):
-    """Load waypoints CSV → list of [x, y, yaw, speed_ratio].
+    """Load waypoints CSV → list of [x, y, yaw, speed_ratio, friction].
 
     'mppi/...' paths are Levine 9-col (';' delimited, 3 header lines): extract
     [x_m, y_m, psi_rad, vx_mps] and rescale vx to a 0-1 ratio using the file's
     own min/max so the colormap spans red→cyan regardless of absolute speed.
-    Everything else uses the standard pure-pursuit 4-col loader."""
+    If a 10th column is present it's loaded as per-waypoint friction; otherwise
+    friction = NaN (the UI fills it in with current min_friction on display).
+    Everything else uses the standard pure-pursuit 4-or-5-col loader."""
     full = _resolve(rel_path)
     if rel_path.startswith("mppi/"):
-        wps9 = np.loadtxt(str(full), delimiter=';', skiprows=3)
-        xy_yaw_v = wps9[:, [1, 2, 3, 5]]   # x_m, y_m, psi_rad, vx_mps
+        wps = np.loadtxt(str(full), delimiter=';', skiprows=3)
+        cols = [1, 2, 3, 5]
+        xy_yaw_v = wps[:, cols]   # x_m, y_m, psi_rad, vx_mps
         vx = xy_yaw_v[:, 3]
         vmin, vmax = float(vx.min()), float(vx.max())
         span = max(vmax - vmin, 1e-6)
         xy_yaw_v[:, 3] = np.clip((vx - vmin) / span, 0.0, 1.0)
-        return xy_yaw_v.tolist()
-    return ropt.load_waypoints(str(full)).tolist()
+        # Optional 10th column = friction
+        if wps.shape[1] >= 10:
+            fric = wps[:, 9:10]
+        else:
+            fric = np.full((len(wps), 1), np.nan)
+        out = np.hstack([xy_yaw_v, fric])
+        # JSON can't carry NaN — convert to None so the UI sees null
+        return [[float(v) if np.isfinite(v) else None for v in row] for row in out]
+    arr = ropt.load_waypoints(str(full))
+    return [[float(v) if np.isfinite(v) else None for v in row] for row in arr]
 
 def _save_csv(rel_path, data):
     """Save [[x,y,yaw,speed], ...] to CSV."""
@@ -153,10 +187,12 @@ def _signed_curvature(xy):
     return k
 
 
-def _to_mppi_rows(wps, v_min, v_max, w_tr_const=1.0):
-    """Convert [x, y, yaw, speed_ratio] (closed loop, N rows) into the
-    Levine 9-column array: s_m, x_m, y_m, psi_rad, kappa_radpm, vx_mps,
-    ax_mps2, w_tr_right_m, w_tr_left_m. All purely geometric/kinematic."""
+def _to_mppi_rows(wps, v_min, v_max, w_tr_const=1.0, default_friction=None):
+    """Convert [x, y, yaw, speed_ratio, friction?] (closed loop, N rows) into the
+    Levine 9-or-10-column array: s_m, x_m, y_m, psi_rad, kappa_radpm, vx_mps,
+    ax_mps2, w_tr_right_m, w_tr_left_m [, friction]. The 10th column is included
+    only when the input has a friction column with at least one finite value or
+    a default_friction is supplied."""
     wps = np.asarray(wps, dtype=float)
     n = len(wps)
     xy = wps[:, :2]
@@ -167,35 +203,46 @@ def _to_mppi_rows(wps, v_min, v_max, w_tr_const=1.0):
     diffs = np.roll(xy, -1, axis=0) - xy
     ds = np.linalg.norm(diffs, axis=1)
 
-    # s_m: cumulative arc length, starting at 0
     s = np.concatenate([[0.0], np.cumsum(ds[:-1])])
-
-    # kappa: signed Menger
     kappa = _signed_curvature(xy)
-
-    # vx: invert profile_velocity normalization (raceline_optimizer.py:224)
     vx = v_min + ratio * (v_max - v_min)
-
-    # ax: forward-difference of v² / (2·ds), wrap last entry from segment 0
     ds_safe = np.maximum(ds, 1e-6)
     ax = (np.roll(vx, -1) ** 2 - vx ** 2) / (2.0 * ds_safe)
-
     w_tr_right = np.full(n, float(w_tr_const))
     w_tr_left  = np.full(n, float(w_tr_const))
 
-    rows = np.column_stack([s, xy[:, 0], xy[:, 1], psi, kappa, vx, ax, w_tr_right, w_tr_left])
-    return rows
+    cols = [s, xy[:, 0], xy[:, 1], psi, kappa, vx, ax, w_tr_right, w_tr_left]
+
+    # Friction column: only emit if input has it OR default supplied
+    fric_arr = None
+    if wps.shape[1] >= 5 and np.isfinite(wps[:, 4]).any():
+        fric_arr = wps[:, 4].copy()
+        # Replace any remaining NaN with default_friction or column mean
+        if not np.isfinite(fric_arr).all():
+            fill = default_friction if default_friction is not None else float(np.nanmean(fric_arr))
+            fric_arr[~np.isfinite(fric_arr)] = fill
+    elif default_friction is not None:
+        fric_arr = np.full(n, float(default_friction))
+
+    if fric_arr is not None:
+        cols.append(fric_arr)
+
+    return np.column_stack(cols)
 
 
 def _save_mppi_csv(out_path, rows):
-    """Write 3-line header + ';'-delimited body, %.18e precision (matches
-    levine.csv exactly so Track.from_numpy parses it identically)."""
+    """Write 3-line header + ';'-delimited body, %.18e precision. Header
+    auto-extends to 10th column when friction is present."""
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    has_fric = rows.shape[1] >= 10
+    cols_str = "s_m; x_m; y_m; psi_rad; kappa_radpm; vx_mps; ax_mps2; w_tr_right_m; w_tr_left_m"
+    if has_fric:
+        cols_str += "; friction"
     header = (
         "# " + datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S") + "\n"
         "# " + hashlib.md5(rows.tobytes()).hexdigest() + "\n"
-        "# s_m; x_m; y_m; psi_rad; kappa_radpm; vx_mps; ax_mps2; w_tr_right_m; w_tr_left_m\n"
+        "# " + cols_str + "\n"
     )
     with open(out_path, "w") as f:
         f.write(header)
@@ -270,8 +317,11 @@ def _offset_raceline(base_wps, offset_m, map_yaml=None, safety_margin=0.15):
     dy = np.diff(new_xy[:, 1], append=new_xy[0, 1])
     yaw = np.arctan2(dy, dx)
 
-    # Keep base speed profile
-    result = np.column_stack([new_xy, yaw, base_wps[:, 3]])
+    # Keep base speed profile and friction (5-col if present)
+    if base_wps.shape[1] >= 5:
+        result = np.column_stack([new_xy, yaw, base_wps[:, 3], base_wps[:, 4]])
+    else:
+        result = np.column_stack([new_xy, yaw, base_wps[:, 3]])
     return result
 
 
@@ -317,8 +367,10 @@ def api_csv_save():
     body = request.json
     rel = body.get("path", "")
     data = body.get("data", [])
+    min_friction = body.get("min_friction")  # fills NaN friction on save if provided
     try:
-        _save_csv(rel, data)
+        wps = _wps_from_json(data, min_friction=min_friction)
+        _save_csv(rel, wps.tolist())
         return jsonify({"ok": True, "path": rel})
     except Exception as e:
         return jsonify({"error": str(e)}), 400
@@ -326,18 +378,18 @@ def api_csv_save():
 @app.route("/api/offset", methods=["POST"])
 def api_offset():
     body = request.json
-    base = np.array(body["base"])  # [[x,y,yaw,speed], ...]
+    base = _wps_from_json(body["base"], min_friction=body.get("min_friction"))
     offset_m = float(body.get("offset", 0.3))
     map_yaml = body.get("map_yaml")
     safety_margin = float(body.get("safety_margin", 0.15))
     result = _offset_raceline(base, offset_m, map_yaml=map_yaml, safety_margin=safety_margin)
-    return jsonify(result.tolist())
+    return jsonify(_wps_to_json(result))
 
 @app.route("/api/profile", methods=["POST"])
 def api_profile():
     body = request.json
-    wps = np.array(body["waypoints"])
     params = body.get("params", {})
+    wps = _wps_from_json(body["waypoints"], min_friction=params.get("mu"))
     profiled = ropt.profile_velocity(
         wps,
         v_max=params.get("v_max", 5.0),
@@ -346,7 +398,7 @@ def api_profile():
         a_brake=params.get("a_brake", 8.0),
         mu=params.get("mu", 0.34),
     )
-    return jsonify(profiled.tolist())
+    return jsonify(_wps_to_json(profiled))
 
 @app.route("/api/estimate-laptime", methods=["POST"])
 def api_estimate_laptime():
@@ -372,7 +424,7 @@ def api_extract_centerline():
                                          num_points=num_points, margin=margin)
         # extract_centerline returns (waypoints, track_widths) tuple
         wps = result[0] if isinstance(result, tuple) else result
-        return jsonify(wps.tolist())
+        return jsonify(_wps_to_json(wps))
     except Exception as e:
         import traceback
         return jsonify({"error": str(e), "trace": traceback.format_exc()}), 400
@@ -381,46 +433,63 @@ def api_extract_centerline():
 def api_reverse():
     """Reverse waypoint order and flip yaw by pi."""
     body = request.json
-    wps = np.array(body["waypoints"])
+    wps = _wps_from_json(body["waypoints"])
     wps = wps[::-1].copy()
     # Flip yaw by pi
     wps[:, 2] = np.arctan2(np.sin(wps[:, 2] + np.pi), np.cos(wps[:, 2] + np.pi))
-    return jsonify(wps.tolist())
+    return jsonify(_wps_to_json(wps))
 
 @app.route("/api/resample", methods=["POST"])
 def api_resample():
-    """Resample waypoints with curvature-biased point distribution."""
+    """Resample waypoints with curvature-biased point distribution.
+    Preserves friction column by nearest-neighbor interpolation."""
     body = request.json
-    wps = np.array(body["waypoints"])
+    wps = _wps_from_json(body["waypoints"], min_friction=body.get("min_friction"))
     num_points = body.get("num_points", len(wps))
     turn_bias = body.get("turn_bias", 2.0)
     try:
         from scipy.interpolate import splprep, splev
         xy = wps[:, :2]
-        # Tight spline fit — preserve original trajectory shape, just redistribute points
-        # Try interpolating (s=0) first, fall back to small s if it fails
         try:
             tck, _ = splprep([xy[:, 0], xy[:, 1]], s=0, per=True, k=3)
         except Exception:
             tck, _ = splprep([xy[:, 0], xy[:, 1]], s=0.001, per=True, k=3)
-        # Evaluate at many uniform points to get clean curvature estimate
         u_dense = np.linspace(0, 1, max(300, len(xy) * 4), endpoint=False)
         x_d, y_d = splev(u_dense, tck)
         xy_dense = np.column_stack([x_d, y_d])
-        # Compute biased u values from the dense curve
         u_new = ropt.curvature_biased_resample(xy_dense, num_points, turn_bias=turn_bias)
         x_s, y_s = splev(u_new, tck)
         dx_s, dy_s = splev(u_new, tck, der=1)
         yaw_s = np.arctan2(dy_s, dx_s)
-        # Interpolate speed from original
         orig_u = np.linspace(0, 1, len(wps), endpoint=False)
         speed_s = np.interp(u_new, orig_u, wps[:, 3])
-        result = np.column_stack([x_s, y_s, yaw_s, speed_s])
-        return jsonify(result.tolist())
+        # Per-waypoint friction via nearest-input-index lookup
+        nearest_idx = np.round(u_new * len(wps)).astype(int) % len(wps)
+        fric_s = wps[nearest_idx, 4]
+        result = np.column_stack([x_s, y_s, yaw_s, speed_s, fric_s])
+        return jsonify(_wps_to_json(result))
     except Exception as e:
         import traceback
         traceback.print_exc()
         return jsonify({"error": str(e)}), 400
+
+@app.route("/api/apply-friction", methods=["POST"])
+def api_apply_friction():
+    """Set friction value for a list of waypoint indices.
+    Body: {waypoints, indices: [i, ...], friction: float}
+    Returns updated waypoints."""
+    body = request.json
+    wps = _wps_from_json(body["waypoints"], min_friction=body.get("min_friction"))
+    indices = body.get("indices", [])
+    friction = float(body.get("friction", 0.0))
+    if wps.shape[1] < 5:
+        # Pad to 5-col (defensive — _wps_from_json should already do this)
+        wps = np.hstack([wps, np.full((wps.shape[0], 1), friction)])
+    n = wps.shape[0]
+    for i in indices:
+        if 0 <= int(i) < n:
+            wps[int(i), 4] = friction
+    return jsonify(_wps_to_json(wps))
 
 @app.route("/api/inflation", methods=["POST"])
 def api_inflation():
@@ -446,12 +515,12 @@ def api_inflation():
 @app.route("/api/optimize", methods=["POST"])
 def api_optimize():
     body = request.json
-    wps = np.array(body["waypoints"])
+    mu = body.get("mu", 0.34)
+    wps = _wps_from_json(body["waypoints"], min_friction=mu)
     yaml_path = body["map_yaml"]
     margin = body.get("margin", 0.20)
     car_width = body.get("car_width", 0.30)
     num_points = body.get("num_points", 150)
-    mu = body.get("mu", 0.34)
     try:
         img, resolution, origin = ropt.load_map(yaml_path)
         # Get track widths for optimization
@@ -485,7 +554,7 @@ def api_optimize():
             for r, c in zip(rows[::4], cols[::4]):
                 wx, wy = ropt.pixel_to_world(r, c, resolution, origin, img.shape)
                 inflation_pts.append([float(wx), float(wy)])
-        return jsonify({"waypoints": opt_wps.tolist(), "inflation": inflation_pts})
+        return jsonify({"waypoints": _wps_to_json(opt_wps), "inflation": inflation_pts})
     except Exception as e:
         import traceback
         return jsonify({"error": str(e), "trace": traceback.format_exc()}), 400
@@ -499,7 +568,8 @@ def api_export_mppi():
     Writes to MPPI_WP_DIR/<name>.csv and verifies it parses with the MPPI loader.
     """
     body = request.json
-    wps = np.array(body["waypoints"])
+    min_friction = body.get("min_friction")
+    wps = _wps_from_json(body["waypoints"], min_friction=min_friction)
     v_min = float(body.get("v_min", 1.5))
     v_max = float(body.get("v_max", 7.6))
     name = (body.get("name") or "raceline").strip()
@@ -508,13 +578,13 @@ def api_export_mppi():
     w_tr = float(body.get("w_tr", 1.0))
 
     try:
-        rows = _to_mppi_rows(wps, v_min, v_max, w_tr_const=w_tr)
+        rows = _to_mppi_rows(wps, v_min, v_max, w_tr_const=w_tr, default_friction=min_friction)
         out_path = MPPI_WP_DIR / name
         _save_mppi_csv(out_path, rows)
 
         # Sanity-check: re-load with the exact loader settings the MPPI uses
         check = np.loadtxt(str(out_path), delimiter=";", skiprows=3)
-        if check.shape != rows.shape or check.shape[1] != 9:
+        if check.shape != rows.shape or check.shape[1] not in (9, 10):
             return jsonify({"error": f"Round-trip shape mismatch: got {check.shape}, expected {rows.shape}"}), 500
 
         return jsonify({
@@ -543,11 +613,12 @@ def api_push():
         return jsonify({"error": "ROS node not initialized"}), 500
     body = request.json
     target = body.get("target", "")
-    wps = np.array(body["waypoints"])
+    min_friction = body.get("min_friction")
+    wps = _wps_from_json(body["waypoints"], min_friction=min_friction)
     if target == "mppi":
         v_min = float(body.get("v_min", 1.5))
         v_max = float(body.get("v_max", 7.6))
-        rows = _to_mppi_rows(wps, v_min, v_max)
+        rows = _to_mppi_rows(wps, v_min, v_max, default_friction=min_friction)
         client, fmt = STUDIO_NODE.mppi_client, "mppi"
     elif target == "pp":
         rows = wps

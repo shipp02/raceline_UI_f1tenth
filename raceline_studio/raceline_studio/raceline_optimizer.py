@@ -105,16 +105,31 @@ def inflate_map(img, resolution, car_width):
     return img_inflated, free_inflated.astype(bool), newly_blocked
 
 
-def load_waypoints(path):
-    """Load waypoints CSV: x, y, yaw, speed."""
-    return np.loadtxt(path, delimiter=',')
+def load_waypoints(path, default_friction=None):
+    """Load waypoints CSV: x, y, yaw, speed [, friction].
+
+    Backwards-compatible: 4-col CSVs (legacy) get friction column filled with
+    `default_friction` (or NaN if None, so downstream code can detect missing).
+    """
+    data = np.loadtxt(path, delimiter=',')
+    if data.ndim == 1:
+        data = data[None, :]
+    if data.shape[1] == 4:
+        fric = np.full((data.shape[0], 1),
+                       default_friction if default_friction is not None else np.nan)
+        data = np.hstack([data, fric])
+    return data
 
 
 def save_waypoints(waypoints, path):
-    """Save waypoints CSV: x, y, yaw, speed."""
+    """Save waypoints CSV: x, y, yaw, speed [, friction].
+
+    Pure_pursuit reads only the first 4 columns; the 5th column is preserved for
+    consumers that care about per-waypoint friction (e.g. MPPI).
+    """
     os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
     np.savetxt(path, waypoints, fmt='%.6f', delimiter=', ')
-    print(f"Saved {len(waypoints)} waypoints to {path}")
+    print(f"Saved {len(waypoints)} waypoints ({waypoints.shape[1]} cols) to {path}")
 
 
 def compute_curvature(xy):
@@ -167,12 +182,13 @@ def profile_velocity(waypoints, v_max=None, a_max=None, a_brake=None,
                      mu=None, v_min=None):
     """Add optimal velocity profile to waypoints using forward-backward integration.
 
-    This is the single biggest performance gain available. Works on ANY waypoints.
+    Uses per-waypoint friction (column 4) when present; falls back to scalar `mu`
+    for waypoints with missing friction (NaN) or for legacy 4-column input.
 
     Args:
-        waypoints: (N, 4) array [x, y, yaw, speed]
+        waypoints: (N, 4) or (N, 5) array [x, y, yaw, speed, friction?]
     Returns:
-        (N, 4) array with speed column filled by optimal profile
+        (N, ncols) array with speed column filled by optimal profile (preserves friction col)
     """
     v_max = v_max or DEFAULTS['v_max']
     a_max = a_max or DEFAULTS['a_max']
@@ -184,6 +200,12 @@ def profile_velocity(waypoints, v_max=None, a_max=None, a_brake=None,
     N = len(waypoints)
     xy = waypoints[:, :2]
 
+    # Per-waypoint friction: use column 4 if available, fill NaN with scalar mu
+    if waypoints.shape[1] >= 5:
+        mu_arr = np.where(np.isfinite(waypoints[:, 4]), waypoints[:, 4], mu)
+    else:
+        mu_arr = np.full(N, mu)
+
     # Segment lengths
     diffs = np.roll(xy, -1, axis=0) - xy
     ds = np.linalg.norm(diffs, axis=1)
@@ -194,11 +216,11 @@ def profile_velocity(waypoints, v_max=None, a_max=None, a_brake=None,
     from scipy.ndimage import uniform_filter1d
     curvature = uniform_filter1d(curvature, size=max(3, N // 10), mode='wrap')
 
-    # Max cornering speed: v = sqrt(mu * g / kappa)
+    # Max cornering speed: v = sqrt(mu_i * g / kappa_i) per waypoint
     v_cornering = np.full(N, v_max)
     nonzero = curvature > 1e-6
     v_cornering[nonzero] = np.minimum(
-        np.sqrt(mu * g / curvature[nonzero]), v_max
+        np.sqrt(mu_arr[nonzero] * g / curvature[nonzero]), v_max
     )
     v_cornering = np.clip(v_cornering, v_min, v_max)
 
@@ -387,7 +409,12 @@ def extract_centerline(img, resolution, origin, num_points=None, margin=None):
     nearest = np.clip(nearest, 0, len(raw_widths) - 1)
     track_widths = raw_widths[nearest]
 
-    waypoints = np.column_stack([x_new, y_new, yaw_new, np.zeros(num_points)])
+    # 5th column = friction (NaN = "unset", caller fills in with current min_friction)
+    waypoints = np.column_stack([
+        x_new, y_new, yaw_new,
+        np.zeros(num_points),
+        np.full(num_points, np.nan),
+    ])
     return waypoints, track_widths
 
 
@@ -499,6 +526,11 @@ def optimize_raceline(waypoints, track_widths, margin=None, num_points=None, tur
 
     optimized_xy = raceline_from_alpha(result.x)
 
+    # Friction column carried over from input (interpolated to new sample positions
+    # by nearest-input-index). NaN if input had no friction column.
+    has_fric = waypoints.shape[1] >= 5
+    in_fric = waypoints[:, 4] if has_fric else np.full(N, np.nan)
+
     # Smooth the result with curvature-biased resampling
     try:
         tck, u = splprep([optimized_xy[:, 0], optimized_xy[:, 1]],
@@ -508,14 +540,17 @@ def optimize_raceline(waypoints, track_widths, margin=None, num_points=None, tur
         x_s, y_s = splev(u_new, tck)
         dx_s, dy_s = splev(u_new, tck, der=1)
         yaw_s = np.arctan2(dy_s, dx_s)
-        return np.column_stack([x_s, y_s, yaw_s, np.zeros(num_points)])
+        # Map each new sample to the nearest input index for friction lookup
+        nearest_idx = np.round(u_new * N).astype(int) % N
+        fric_s = in_fric[nearest_idx]
+        return np.column_stack([x_s, y_s, yaw_s, np.zeros(num_points), fric_s])
     except Exception:
         # If spline fails, just use the raw optimized points
         dx = np.roll(optimized_xy[:, 0], -1) - optimized_xy[:, 0]
         dy = np.roll(optimized_xy[:, 1], -1) - optimized_xy[:, 1]
         yaw = np.arctan2(dy, dx)
         return np.column_stack([optimized_xy[:, 0], optimized_xy[:, 1],
-                                yaw, np.zeros(N)])
+                                yaw, np.zeros(N), in_fric])
 
 
 # ===================================================================

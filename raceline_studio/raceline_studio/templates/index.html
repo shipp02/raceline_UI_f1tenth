@@ -148,13 +148,55 @@
         <input type="range" class="param-slider w-full" id="a_brake" min="2" max="15" step="0.1" value="8.0" oninput="paramChanged(this)">
       </div>
       <div class="space-y-1">
-        <label class="flex justify-between text-xs"><span>friction (mu)</span><span id="mu_val" class="text-blue-400">0.41</span></label>
+        <label class="flex justify-between text-xs"><span>min friction (μ)</span><span id="mu_val" class="text-blue-400">0.41</span></label>
         <input type="range" class="param-slider w-full" id="mu" min="0.1" max="1.0" step="0.01" value="0.41" oninput="paramChanged(this)">
+      </div>
+      <div class="space-y-1">
+        <label class="flex justify-between text-xs"><span>max friction (μ)</span><span id="mu_max_val" class="text-blue-400">0.70</span></label>
+        <input type="range" class="param-slider w-full" id="mu_max" min="0.1" max="1.5" step="0.01" value="0.70" oninput="paramChanged(this)">
+        <p class="text-xs text-slate-600">Track baseline = min μ; high-grip patches = max μ. Per-waypoint, used by profiler & MPPI.</p>
       </div>
       <button class="btn btn-primary w-full" onclick="reprofile()">Re-profile Speed</button>
       <div id="laptime-display" class="text-center text-sm text-slate-400"></div>
       <div id="speed-stats" class="text-xs text-slate-500 text-center space-y-0.5"></div>
       <!-- <p class="text-xs text-slate-600 text-center">yaml: slow_speed=v_min, fast_speed=v_max</p> -->
+    </div>
+    </details>
+
+    <details open class="panel">
+    <summary class="px-3 py-2 text-xs font-semibold text-slate-400 uppercase tracking-wide border-b border-t border-slate-700">
+      <span>Selection Speed</span><span class="chev">▼</span>
+    </summary>
+    <div class="p-3 space-y-3">
+      <div id="sel-count" class="text-xs text-slate-400 text-center">No waypoints selected</div>
+      <div class="space-y-1">
+        <label class="flex justify-between text-xs"><span>scale ×</span><span id="sel_scale_val" class="text-blue-400">1.20</span></label>
+        <input type="range" class="param-slider w-full" id="sel_scale" min="0.5" max="1.5" step="0.05" value="1.2" oninput="paramChanged(this)">
+      </div>
+      <button class="btn btn-primary w-full" onclick="scaleSelectionSpeed()">Apply to selection</button>
+      <div class="flex gap-2">
+        <button class="btn btn-secondary btn-sm flex-1" onclick="applySelectionScale(0.95)">&#8722;5%</button>
+        <button class="btn btn-secondary btn-sm flex-1" onclick="applySelectionScale(1.05)">+5%</button>
+      </div>
+      <p class="text-xs text-slate-600">Ctrl-drag / Ctrl-click on the map to pick waypoints (e.g. a grippy turn), then scale their speed. Keys: <span class="text-slate-400">]</span> +5%, <span class="text-slate-400">[</span> &#8722;5%. Ratio caps at 1.0 (=v_max); flows into MPPI vx + accel on export.</p>
+    </div>
+    </details>
+
+    <details open class="panel">
+    <summary class="px-3 py-2 text-xs font-semibold text-slate-400 uppercase tracking-wide border-b border-t border-slate-700">
+      <span>Selection Friction</span><span class="chev">▼</span>
+    </summary>
+    <div class="p-3 space-y-2">
+      <div id="sel-fric-count" class="text-xs text-slate-400 text-center">No waypoints selected</div>
+      <div class="flex gap-2">
+        <button class="btn btn-secondary btn-sm flex-1" onclick="applyFrictionToSelection('min')">Set min μ</button>
+        <button class="btn btn-primary btn-sm flex-1" onclick="applyFrictionToSelection('max')">Set max μ</button>
+      </div>
+      <label class="flex items-center gap-2 text-xs text-slate-300">
+        <input type="checkbox" id="color-by-friction" onchange="toggleFrictionColor()" class="rounded">
+        Color trajectory by friction
+      </label>
+      <p class="text-xs text-slate-600">Select waypoints on a high-grip patch, set max μ. Re-profile to see speed gains.</p>
     </div>
     </details>
 
@@ -359,6 +401,11 @@ document.addEventListener('keydown', e => {
     drawMap(); updateSpeedChart(); computeLapTime(activeSlot);
     toast(`Deleted ${sorted.length} waypoints`);
   }
+  // [ / ] nudge selected waypoint speeds down / up by 5%
+  if ((e.key === '[' || e.key === ']') && selectedIndices.size && slots[activeSlot]) {
+    e.preventDefault();
+    applySelectionScale(e.key === ']' ? 1.05 : 0.95);
+  }
 });
 
 // Speed → color
@@ -495,6 +542,12 @@ async function computeLapTime(slotIdx) {
 async function loadCsvToSlot(csvPath, idx) {
   const data = await api(`/api/csv?path=${encodeURIComponent(csvPath)}`);
   if (data.error) { toast(data.error, 'error'); return; }
+  // Normalize to 5 cols: legacy files / MPPI files may have null friction → fill with current min μ.
+  const minF = getMinFriction();
+  data.forEach(row => {
+    if (row.length < 5) row.push(minF);
+    else if (row[4] === null || row[4] === undefined) row[4] = minF;
+  });
   slots[idx] = { name: csvPath.split('/').pop().replace('.csv',''), data, csvPath };
   activeSlot = idx;
   selectedIndices.clear();
@@ -553,13 +606,18 @@ function drawMap() {
     ctx.lineWidth = isActive ? 3 : 1.5;
     ctx.globalAlpha = isActive ? 1.0 : 0.4;
 
-    // Draw speed-colored segments
+    // Per-waypoint color: speed-based (default) or friction-based (toggle)
+    const minF = getMinFriction();
+    const wpColor = (wp) => colorByFriction
+      ? frictionColor((wp.length >= 5 && wp[4] != null) ? wp[4] : minF)
+      : speedColor(wp[3]);
+
+    // Draw colored segments
     for (let j = 0; j < s.data.length; j++) {
       const j2 = (j + 1) % s.data.length;
       const [x1,y1] = w2c(s.data[j][0], s.data[j][1]);
       const [x2,y2] = w2c(s.data[j2][0], s.data[j2][1]);
-      const ratio = s.data[j][3];
-      ctx.strokeStyle = isActive ? speedColor(ratio) : SLOT_COLORS[i];
+      ctx.strokeStyle = isActive ? wpColor(s.data[j]) : SLOT_COLORS[i];
       ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
     }
     ctx.globalAlpha = 1.0;
@@ -570,7 +628,7 @@ function drawMap() {
         const [cx, cy] = w2c(wp[0], wp[1]);
         const sel = selectedIndices.has(j);
         const rad = sel ? 6 : 4;
-        ctx.fillStyle = speedColor(wp[3]);
+        ctx.fillStyle = wpColor(wp);
         ctx.beginPath(); ctx.arc(cx, cy, rad, 0, Math.PI*2); ctx.fill();
         ctx.strokeStyle = sel ? '#000' : '#fff';
         ctx.lineWidth = 0.5;
@@ -594,6 +652,7 @@ function drawMap() {
   const info = document.getElementById('map-info');
   const a = slots[activeSlot];
   info.textContent = a ? `Slot ${activeSlot+1}: ${a.name} (${a.data.length} pts)` : 'Click a CSV to load';
+  updateSelCount();
 }
 
 // ── Map Controls (pan/zoom/edit) ─────────────────────────────────────────
@@ -793,10 +852,12 @@ function updateHoverTooltip(e) {
     const vmax = parseFloat(document.getElementById('v_max').value);
     const vmin = parseFloat(document.getElementById('v_min').value);
     const actual = vmin + wp[3] * (vmax - vmin);
+    const fric = (wp.length >= 5 && wp[4] != null) ? wp[4] : getMinFriction();
     tooltip.innerHTML = `
       <div class="text-slate-300">idx <b>${minI}</b> / ${s.data.length}</div>
       <div>ratio: <span class="text-blue-400">${wp[3].toFixed(3)}</span></div>
       <div>speed: <span class="text-green-400">${actual.toFixed(2)} m/s</span></div>
+      <div>μ: <span class="text-amber-400">${fric.toFixed(2)}</span></div>
     `;
     tooltip.style.display = 'block';
     tooltip.style.left = (e.clientX + 12) + 'px';
@@ -839,11 +900,15 @@ function updateSpeedChart() {
     if (i === activeSlot) {
       const vmax = parseFloat(document.getElementById('v_max').value);
       const vmin = parseFloat(document.getElementById('v_min').value);
-      // Ratio trace (left axis)
+      const minF = getMinFriction();
+      // Ratio trace (left axis) — color follows friction toggle, same as map
+      const colorFor = (wp) => colorByFriction
+        ? frictionColor((wp && wp.length >= 5 && wp[4] != null) ? wp[4] : minF)
+        : speedColor(wp ? wp[3] : 0);
       datasets.push({
         label: `${i+1}: ${s.name} (ratio)`,
         data: s.data.map(wp => wp[3]),
-        segment: { borderColor: ctx => speedColor(s.data[ctx.p0DataIndex]?.[3] ?? 0) },
+        segment: { borderColor: ctx => colorFor(s.data[ctx.p0DataIndex]) },
         borderWidth: 2, pointRadius: 0, tension: 0.2, yAxisID: 'y',
       });
       // Actual speed trace (right axis, m/s)
@@ -892,6 +957,78 @@ function updateSpeedStats() {
   `;
 }
 
+// ── Selection speed scaling ───────────────────────────────────────────────
+// Boost (or trim) the speed of the currently-selected waypoints. We only
+// touch the 0–1 speed ratio; MPPI export re-derives vx + accel from it, and
+// Pure Pursuit stores the ratio directly — so one lever feeds both formats.
+function applySelectionScale(factor) {
+  const s = slots[activeSlot];
+  if (!s) { toast('No active raceline', 'warn'); return; }
+  if (!selectedIndices.size) { toast('Select waypoints first (Ctrl-drag on the map)', 'warn'); return; }
+  pushUndo(activeSlot);
+  selectedIndices.forEach(i => {
+    s.data[i][3] = Math.max(0, Math.min(1, s.data[i][3] * factor));
+  });
+  drawMap(); updateSpeedChart(); computeLapTime(activeSlot);
+  toast(`Scaled ${selectedIndices.size} waypoint${selectedIndices.size > 1 ? 's' : ''} ×${factor.toFixed(2)}`);
+}
+function scaleSelectionSpeed() {
+  applySelectionScale(parseFloat(document.getElementById('sel_scale').value));
+}
+function updateSelCount() {
+  const n = selectedIndices.size;
+  const labels = ['sel-count', 'sel-fric-count'];
+  const msg = n
+    ? `<span class="text-blue-400 font-semibold">${n}</span> waypoint${n > 1 ? 's' : ''} selected`
+    : 'No waypoints selected';
+  labels.forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = msg;
+  });
+}
+
+// Color trajectory by per-waypoint friction instead of by speed
+let colorByFriction = false;
+function toggleFrictionColor() {
+  colorByFriction = document.getElementById('color-by-friction').checked;
+  drawMap();
+  updateSpeedChart();
+}
+
+function getMinFriction() { return parseFloat(document.getElementById('mu').value); }
+function getMaxFriction() { return parseFloat(document.getElementById('mu_max').value); }
+
+// Map a friction value (μ) to a color: red (low) → green (high)
+function frictionColor(mu) {
+  const lo = getMinFriction(), hi = getMaxFriction();
+  const t = Math.max(0, Math.min(1, (mu - lo) / Math.max(hi - lo, 1e-6)));
+  // Red → amber → green gradient
+  const r = Math.round(220 * (1 - t));
+  const g = Math.round(200 * t + 60 * (1 - t));
+  const b = 50;
+  return `rgb(${r},${g},${b})`;
+}
+
+async function applyFrictionToSelection(which) {
+  const s = slots[activeSlot];
+  if (!s) { toast('Load a raceline first', 'warn'); return; }
+  if (!selectedIndices.size) { toast('Select waypoints first (Ctrl+click / Ctrl+drag)', 'warn'); return; }
+  const fric = which === 'max' ? getMaxFriction() : getMinFriction();
+  pushUndo(activeSlot);
+  const result = await api('/api/apply-friction', { method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({
+      waypoints: s.data,
+      indices: [...selectedIndices],
+      friction: fric,
+      min_friction: getMinFriction(),
+    })
+  });
+  if (result.error) { toast(result.error, 'error'); return; }
+  s.data = result;
+  drawMap(); updateSpeedChart();
+  toast(`Set μ=${fric.toFixed(2)} on ${selectedIndices.size} waypoint${selectedIndices.size > 1 ? 's' : ''}`);
+}
+
 // ── Inflation overlay ────────────────────────────────────────────────────
 let showInflation = true;
 async function toggleInflation() {
@@ -921,7 +1058,8 @@ async function generateOffset(offsetM) {
   const totalMargin = carHW + wallClear;
   const result = await api('/api/offset', { method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify({base: base.data, offset: offsetM,
-      map_yaml: mapInfo ? mapInfo.yaml : null, safety_margin: totalMargin}) });
+      map_yaml: mapInfo ? mapInfo.yaml : null, safety_margin: totalMargin,
+      min_friction: getMinFriction()}) });
   if (result.error) { toast(result.error, 'error'); return; }
   const target = offsetM > 0 ? 1 : 2;
   const dir = offsetM > 0 ? 'left' : 'right';
@@ -952,7 +1090,8 @@ async function resampleActive() {
   const npts = parseInt(document.getElementById('rs_npts').value);
   const bias = parseFloat(document.getElementById('rs_turnbias').value);
   const result = await api('/api/resample', { method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({waypoints: s.data, num_points: npts, turn_bias: bias}) });
+    body: JSON.stringify({waypoints: s.data, num_points: npts, turn_bias: bias,
+      min_friction: getMinFriction()}) });
   if (result.error) { toast(result.error, 'error'); return; }
   s.data = result;
   drawMap(); updateSpeedChart();
@@ -1046,7 +1185,7 @@ async function savePP(asNew) {
     path = s.csvPath;
   }
   const result = await api('/api/csv', { method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({path, data: s.data}) });
+    body: JSON.stringify({path, data: s.data, min_friction: getMinFriction()}) });
   if (result.error) { toast('Save failed: ' + result.error, 'error'); return; }
   s.csvPath = path; s.name = path.split('/').pop().replace('.csv','');
   renderSlotBar(); toast(`Saved → ${path}`); loadCsvList();
@@ -1069,7 +1208,7 @@ async function saveMppi(asNew) {
   const v_max = parseFloat(document.getElementById('v_max').value);
   const v_min = parseFloat(document.getElementById('v_min').value);
   const result = await api('/api/export-mppi', { method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({waypoints: s.data, v_min, v_max, name}) });
+    body: JSON.stringify({waypoints: s.data, v_min, v_max, name, min_friction: getMinFriction()}) });
   if (result.error) { toast('Save failed: ' + result.error, 'error'); return; }
   s.csvPath = 'mppi/sim/' + name; s.name = name.replace('.csv','');
   renderSlotBar(); toast(`Saved → ${result.path} (${result.rows} pts, vx ${result.vx_min.toFixed(1)}–${result.vx_max.toFixed(1)} m/s)`); loadCsvList();
@@ -1078,7 +1217,7 @@ async function saveMppi(asNew) {
 async function pushLive(target) {
   const s = slots[activeSlot];
   if (!s) { toast('No raceline in active slot', 'warn'); return; }
-  const body = { target, waypoints: s.data };
+  const body = { target, waypoints: s.data, min_friction: getMinFriction() };
   if (target === 'mppi') {
     body.v_min = parseFloat(document.getElementById('v_min').value);
     body.v_max = parseFloat(document.getElementById('v_max').value);
