@@ -30,7 +30,7 @@ MPPI_WAYPOINTS         = "~/ros2_ws/roboracer_ws/src/mppi/mppi_bringup/waypoints
 MAPS_DIRS = ["~/ros2_ws/roboracer_ws/src/f1tenth_gym_ros/maps"]
 
 # Map stem (no extension) that gets floated to the top of the dropdown
-DEFAULT_MAP = "racetrack_levine_cleaned"
+DEFAULT_MAP = "under_map"
 
 # MPPI export endpoint writes here (under the MPPI waypoints root)
 MPPI_EXPORT_SUBDIR = ""
@@ -97,10 +97,17 @@ def _find_maps():
 # ── Waypoint JSON ↔ numpy helpers (handle nullable friction column) ─────
 def _wps_from_json(data, min_friction=None):
     """JSON [[x,y,yaw,speed,friction_or_null], ...] → numpy (N, ≥5) array.
-    None values become NaN; if min_friction given, NaN in col 4 is filled."""
+    None values become NaN; if min_friction given, NaN in col 4 is filled.
+
+    Tolerant of mixed-width rows (e.g. a freshly inserted 4-col waypoint
+    among 5-col rows): shorter rows are padded with NaN to the widest row.
+    """
     if not data:
         return np.zeros((0, 5))
     rows = [[(np.nan if v is None else float(v)) for v in row] for row in data]
+    max_cols = max((len(r) for r in rows), default=5)
+    # Pad short rows with NaN so np.array doesn't choke on mixed widths
+    rows = [r + [np.nan] * (max_cols - len(r)) for r in rows]
     arr = np.array(rows, dtype=float)
     if arr.ndim == 1:
         arr = arr[None, :]
@@ -128,15 +135,46 @@ def _find_csvs():
             csvs.append(f"{prefix}/{f.relative_to(root)}")
     return sorted(csvs)
 
+def _read_meta_header(path):
+    """Read studio metadata from leading '#' comment lines.
+    Returns dict with any of {v_min, v_max, min_friction, max_friction, a_max, a_brake}
+    that were found. Missing keys are simply absent (no None fill)."""
+    import re
+    keys = ("v_min", "v_max", "min_friction", "max_friction", "a_max", "a_brake")
+    out = {}
+    try:
+        with open(path, "r") as f:
+            for _ in range(8):
+                line = f.readline()
+                if not line or not line.startswith("#"):
+                    break
+                low = line.lower()
+                for k in keys:
+                    if k in out:
+                        continue
+                    m = re.search(rf"\b{k}\s*=\s*([0-9.+\-eE]+)", low)
+                    if m:
+                        try:
+                            out[k] = float(m.group(1))
+                        except ValueError:
+                            pass
+    except Exception:
+        pass
+    return out
+
+
 def _load_csv(rel_path):
-    """Load waypoints CSV → list of [x, y, yaw, speed_ratio, friction].
+    """Load waypoints CSV → {waypoints, v_min?, v_max?, min_friction?}.
 
     'mppi/...' paths are Levine 9-col (';' delimited, 3 header lines): extract
     [x_m, y_m, psi_rad, vx_mps] and rescale vx to a 0-1 ratio using the file's
     own min/max so the colormap spans red→cyan regardless of absolute speed.
+    The file's min/max vx ALSO populate v_min/v_max in the response so the UI
+    sliders snap to the values that produced the trajectory.
     If a 10th column is present it's loaded as per-waypoint friction; otherwise
     friction = NaN (the UI fills it in with current min_friction on display).
-    Everything else uses the standard pure-pursuit 4-or-5-col loader."""
+    For pure-pursuit-style 4/5-col files, v_min/v_max are read from a
+    '# v_min=X; v_max=Y' header comment if `_save_csv` wrote one."""
     full = _resolve(rel_path)
     if rel_path.startswith("mppi/"):
         wps = np.loadtxt(str(full), delimiter=';', skiprows=3)
@@ -152,17 +190,35 @@ def _load_csv(rel_path):
         else:
             fric = np.full((len(wps), 1), np.nan)
         out = np.hstack([xy_yaw_v, fric])
-        # JSON can't carry NaN — convert to None so the UI sees null
-        return [[float(v) if np.isfinite(v) else None for v in row] for row in out]
+        return {
+            "waypoints": [[float(v) if np.isfinite(v) else None for v in row] for row in out],
+            "v_min": vmin,
+            "v_max": vmax,
+        }
     arr = ropt.load_waypoints(str(full))
-    return [[float(v) if np.isfinite(v) else None for v in row] for row in arr]
+    meta = _read_meta_header(full)
+    return {
+        "waypoints": [[float(v) if np.isfinite(v) else None for v in row] for row in arr],
+        **meta,
+    }
 
-def _save_csv(rel_path, data):
-    """Save [[x,y,yaw,speed], ...] to CSV."""
+def _save_csv(rel_path, data, **meta):
+    """Save [[x,y,yaw,speed,friction?], ...] to CSV with optional studio metadata
+    in a leading '# k=v; ...' comment line. Recognised metadata keys:
+    v_min, v_max, min_friction, max_friction, a_max, a_brake. numpy.loadtxt
+    skips '#' lines by default."""
     full = _resolve(rel_path)
     full.parent.mkdir(parents=True, exist_ok=True)
     wps = np.array(data)
-    ropt.save_waypoints(wps, str(full))
+    finite = {k: v for k, v in meta.items() if v is not None}
+    if finite:
+        header = "# " + "; ".join(f"{k}={float(v):.6f}" for k, v in finite.items())
+        with open(full, "w") as f:
+            f.write(header + "\n")
+            np.savetxt(f, wps, fmt='%.6f', delimiter=', ')
+        print(f"Saved {len(wps)} waypoints ({wps.shape[1]} cols) to {full}  [{header.strip('# ')}]")
+    else:
+        ropt.save_waypoints(wps, str(full))
 
 
 # ── MPPI export (Levine 9-column format) ───────────────────────────────────
@@ -370,7 +426,9 @@ def api_csv_save():
     min_friction = body.get("min_friction")  # fills NaN friction on save if provided
     try:
         wps = _wps_from_json(data, min_friction=min_friction)
-        _save_csv(rel, wps.tolist())
+        meta = {k: body.get(k) for k in ("v_min", "v_max", "min_friction",
+                                          "max_friction", "a_max", "a_brake")}
+        _save_csv(rel, wps.tolist(), **meta)
         return jsonify({"ok": True, "path": rel})
     except Exception as e:
         return jsonify({"error": str(e)}), 400
@@ -416,7 +474,7 @@ def api_estimate_laptime():
 def api_extract_centerline():
     body = request.json
     yaml_path = body["map_yaml"]
-    num_points = body.get("num_points", 150)
+    num_points = body.get("num_points", 350)
     margin = body.get("margin", 0.20)
     try:
         img, resolution, origin = ropt.load_map(yaml_path)

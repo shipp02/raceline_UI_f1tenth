@@ -140,8 +140,8 @@
         <p class="text-xs text-slate-600">Hardware floor (motor/stability)</p>
       </div>
       <div class="space-y-1">
-        <label class="flex justify-between text-xs"><span>a_max (m/s²)</span><span id="a_max_val" class="text-blue-400">5.0</span></label>
-        <input type="range" class="param-slider w-full" id="a_max" min="1" max="12" step="0.1" value="5.0" oninput="paramChanged(this)">
+        <label class="flex justify-between text-xs"><span>a_max (m/s²)</span><span id="a_max_val" class="text-blue-400">6.0</span></label>
+        <input type="range" class="param-slider w-full" id="a_max" min="1" max="12" step="0.1" value="6.0" oninput="paramChanged(this)">
       </div>
       <div class="space-y-1">
         <label class="flex justify-between text-xs"><span>a_brake (m/s²)</span><span id="a_brake_val" class="text-blue-400">8.0</span></label>
@@ -149,11 +149,11 @@
       </div>
       <div class="space-y-1">
         <label class="flex justify-between text-xs"><span>min friction (μ)</span><span id="mu_val" class="text-blue-400">0.41</span></label>
-        <input type="range" class="param-slider w-full" id="mu" min="0.1" max="1.0" step="0.01" value="0.41" oninput="paramChanged(this)">
+        <input type="range" class="param-slider w-full" id="mu" min="0.1" max="2.0" step="0.01" value="0.41" oninput="paramChanged(this)">
       </div>
       <div class="space-y-1">
         <label class="flex justify-between text-xs"><span>max friction (μ)</span><span id="mu_max_val" class="text-blue-400">0.70</span></label>
-        <input type="range" class="param-slider w-full" id="mu_max" min="0.1" max="1.5" step="0.01" value="0.70" oninput="paramChanged(this)">
+        <input type="range" class="param-slider w-full" id="mu_max" min="0.1" max="2.0" step="0.01" value="0.70" oninput="paramChanged(this)">
         <p class="text-xs text-slate-600">Track baseline = min μ; high-grip patches = max μ. Per-waypoint, used by profiler & MPPI.</p>
       </div>
       <button class="btn btn-primary w-full" onclick="reprofile()">Re-profile Speed</button>
@@ -207,7 +207,7 @@
     <div class="p-3 space-y-2">
       <div class="space-y-1">
         <label class="flex justify-between text-xs"><span>Num points</span><span id="rs_npts_val" class="text-blue-400">45</span></label>
-        <input type="range" class="param-slider w-full" id="rs_npts" min="20" max="200" step="5" value="45"
+        <input type="range" class="param-slider w-full" id="rs_npts" min="20" max="600" step="5" value="45"
                oninput="document.getElementById('rs_npts_val').textContent=this.value">
       </div>
       <div class="space-y-1">
@@ -294,12 +294,12 @@
       </div>
       <div class="space-y-1">
         <label class="flex justify-between text-xs"><span>Num points</span><span id="opt_npts_val" class="text-blue-400">50</span></label>
-        <input type="range" class="param-slider w-full" id="opt_npts" min="30" max="200" step="5" value="50"
+        <input type="range" class="param-slider w-full" id="opt_npts" min="30" max="600" step="5" value="50"
                oninput="document.getElementById('opt_npts_val').textContent=this.value">
       </div>
       <div class="space-y-1">
         <label class="flex justify-between text-xs"><span>Friction (mu)</span><span id="opt_mu_val" class="text-blue-400">0.41</span></label>
-        <input type="range" class="param-slider w-full" id="opt_mu" min="0.1" max="1.0" step="0.01" value="0.41"
+        <input type="range" class="param-slider w-full" id="opt_mu" min="0.1" max="2.0" step="0.01" value="0.41"
                oninput="document.getElementById('opt_mu_val').textContent=parseFloat(this.value).toFixed(2)">
       </div>
       <div class="space-y-1">
@@ -308,8 +308,8 @@
                oninput="document.getElementById('opt_vmax_val').textContent=parseFloat(this.value).toFixed(1)">
       </div>
       <div class="space-y-1">
-        <label class="flex justify-between text-xs"><span>a_max (m/s²)</span><span id="opt_amax_val" class="text-blue-400">5.0</span></label>
-        <input type="range" class="param-slider w-full" id="opt_amax" min="1" max="12" step="0.1" value="5.0"
+        <label class="flex justify-between text-xs"><span>a_max (m/s²)</span><span id="opt_amax_val" class="text-blue-400">6.0</span></label>
+        <input type="range" class="param-slider w-full" id="opt_amax" min="1" max="12" step="0.1" value="6.0"
                oninput="document.getElementById('opt_amax_val').textContent=parseFloat(this.value).toFixed(1)">
       </div>
       <div class="space-y-1">
@@ -540,8 +540,30 @@ async function computeLapTime(slotIdx) {
 }
 
 async function loadCsvToSlot(csvPath, idx) {
-  const data = await api(`/api/csv?path=${encodeURIComponent(csvPath)}`);
-  if (data.error) { toast(data.error, 'error'); return; }
+  const resp = await api(`/api/csv?path=${encodeURIComponent(csvPath)}`);
+  if (resp.error) { toast(resp.error, 'error'); return; }
+  // Backend now returns {waypoints, v_min?, v_max?}. Be backwards-compatible:
+  // legacy bare-array responses still work.
+  const data = Array.isArray(resp) ? resp : resp.waypoints;
+  if (!Array.isArray(data)) { toast('Bad CSV response', 'error'); return; }
+
+  // If the file carries studio metadata in its header (v_min/v_max/min_friction/
+  // max_friction/a_max/a_brake), snap each present slider so the loaded
+  // trajectory is interpreted with the exact params that produced it.
+  if (!Array.isArray(resp)) {
+    const slider_map = {
+      v_min: 'v_min', v_max: 'v_max',
+      min_friction: 'mu', max_friction: 'mu_max',
+      a_max: 'a_max', a_brake: 'a_brake',
+    };
+    for (const [metaKey, sliderId] of Object.entries(slider_map)) {
+      if (resp[metaKey] != null) {
+        const el = document.getElementById(sliderId);
+        if (el) { el.value = resp[metaKey]; paramChanged(el); }
+      }
+    }
+  }
+
   // Normalize to 5 cols: legacy files / MPPI files may have null friction → fill with current min μ.
   const minF = getMinFriction();
   data.forEach(row => {
@@ -736,7 +758,9 @@ function initMapControls() {
         if (d < minD) { minD = d; insertAt = i+1; }
       }
       pushUndo(activeSlot);
-      s.data.splice(insertAt, 0, [wx, wy, 0, 0.5]);
+      // Insert with 5 columns (matches the rest of s.data) so the backend
+      // _wps_from_json doesn't reject a mixed-width array on next API call.
+      s.data.splice(insertAt, 0, [wx, wy, 0, 0.5, getMinFriction()]);
       drawMap(); updateSpeedChart();
       return;
     }
@@ -1026,6 +1050,12 @@ async function applyFrictionToSelection(which) {
   if (result.error) { toast(result.error, 'error'); return; }
   s.data = result;
   drawMap(); updateSpeedChart();
+  // Speeds didn't change (only μ), but signal to the user that a re-profile is needed
+  // by flagging the lap-time display as stale.
+  const lapEl = document.getElementById('laptime-display');
+  if (lapEl && lapEl.textContent) {
+    lapEl.innerHTML = lapEl.textContent.replace(/$/, '  <span class="text-amber-400">(re-profile to update)</span>');
+  }
   toast(`Set μ=${fric.toFixed(2)} on ${selectedIndices.size} waypoint${selectedIndices.size > 1 ? 's' : ''}`);
 }
 
@@ -1115,10 +1145,9 @@ async function reprofile() {
   if (result.error) { toast(result.error, 'error'); return; }
   s.data = result;
   drawMap(); updateSpeedChart();
-  // Use same v_min/v_max as profiler for accurate estimate
-  const lt = await api('/api/estimate-laptime', { method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({waypoints: result, v_min: params.v_min, v_max: params.v_max}) });
-  if (lt.lap_time) document.getElementById('laptime-display').textContent = `Est. lap: ${lt.lap_time}s`;
+  // computeLapTime writes BOTH the slot-button label and the laptime-display, so
+  // the lap time stays consistent everywhere after a re-profile.
+  await computeLapTime(activeSlot);
   toast('Speed profile updated');
 }
 
@@ -1185,7 +1214,16 @@ async function savePP(asNew) {
     path = s.csvPath;
   }
   const result = await api('/api/csv', { method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({path, data: s.data, min_friction: getMinFriction()}) });
+    body: JSON.stringify({
+      path, data: s.data,
+      min_friction: getMinFriction(),
+      max_friction: getMaxFriction(),
+      v_min: parseFloat(document.getElementById('v_min').value),
+      v_max: parseFloat(document.getElementById('v_max').value),
+      a_max: parseFloat(document.getElementById('a_max').value),
+      a_brake: parseFloat(document.getElementById('a_brake').value),
+    })
+  });
   if (result.error) { toast('Save failed: ' + result.error, 'error'); return; }
   s.csvPath = path; s.name = path.split('/').pop().replace('.csv','');
   renderSlotBar(); toast(`Saved → ${path}`); loadCsvList();

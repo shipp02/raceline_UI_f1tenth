@@ -35,7 +35,7 @@ from PIL import Image
 # Defaults — tune these via CLI flags
 # ---------------------------------------------------------------------------
 DEFAULTS = {
-    'num_points': 200,
+    'num_points': 600,
     'v_max': 5.0,         # m/s — max straight-line speed
     'a_max': 5.0,         # m/s^2 — max longitudinal acceleration
     'a_brake': 8.0,       # m/s^2 — max braking deceleration
