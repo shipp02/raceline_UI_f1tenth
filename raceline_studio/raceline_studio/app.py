@@ -27,7 +27,8 @@ from raceline_msgs.srv import UpdateRaceline
 PURE_PURSUIT_WAYPOINTS = "~/ros2_ws/roboracer_ws/src/lab5/lab-5-slam-and-pure-pursuit-team5/pure_pursuit/waypoints"
 MPPI_WAYPOINTS         = "~/ros2_ws/roboracer_ws/src/mppi/mppi_bringup/waypoints"
 
-MAPS_DIRS = ["~/ros2_ws/roboracer_ws/src/f1tenth_gym_ros/maps"]
+MAPS_DIRS = ["~/ros2_ws/roboracer_ws/src/f1tenth_gym_ros/maps",
+             "~/ros2_ws/roboracer_ws/src/mppi/autodrive_league/maps"]
 
 # Map stem (no extension) that gets floated to the top of the dropdown
 DEFAULT_MAP = "under_map"

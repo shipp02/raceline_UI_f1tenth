@@ -141,11 +141,11 @@
       </div>
       <div class="space-y-1">
         <label class="flex justify-between text-xs"><span>a_max (m/s²)</span><span id="a_max_val" class="text-blue-400">6.0</span></label>
-        <input type="range" class="param-slider w-full" id="a_max" min="1" max="12" step="0.1" value="6.0" oninput="paramChanged(this)">
+        <input type="range" class="param-slider w-full" id="a_max" min="1" max="30" step="0.1" value="6.0" oninput="paramChanged(this)">
       </div>
       <div class="space-y-1">
         <label class="flex justify-between text-xs"><span>a_brake (m/s²)</span><span id="a_brake_val" class="text-blue-400">8.0</span></label>
-        <input type="range" class="param-slider w-full" id="a_brake" min="2" max="15" step="0.1" value="8.0" oninput="paramChanged(this)">
+        <input type="range" class="param-slider w-full" id="a_brake" min="2" max="30" step="0.1" value="8.0" oninput="paramChanged(this)">
       </div>
       <div class="space-y-1">
         <label class="flex justify-between text-xs"><span>min friction (μ)</span><span id="mu_val" class="text-blue-400">0.41</span></label>
@@ -1255,7 +1255,11 @@ async function saveMppi(asNew) {
 async function pushLive(target) {
   const s = slots[activeSlot];
   if (!s) { toast('No raceline in active slot', 'warn'); return; }
-  const body = { target, waypoints: s.data, min_friction: getMinFriction() };
+  // Send the same v_min/v_max the export uses, otherwise the server falls
+  // back to its defaults (1.5 / 7.6) and Push Live != Save.
+  const body = { target, waypoints: s.data, min_friction: getMinFriction(),
+                 v_min: parseFloat(document.getElementById('v_min').value),
+                 v_max: parseFloat(document.getElementById('v_max').value) };
   if (target === 'mppi') {
     body.v_min = parseFloat(document.getElementById('v_min').value);
     body.v_max = parseFloat(document.getElementById('v_max').value);
