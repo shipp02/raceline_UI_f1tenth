@@ -12,6 +12,7 @@ setup(
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
+        ('lib/' + package_name, ['scripts/studio']),
     ],
     install_requires=['setuptools'],
     zip_safe=False,
@@ -19,9 +20,4 @@ setup(
     maintainer_email='cedrich@seas.upenn.edu',
     description='Flask-based raceline editor with live push to pure_pursuit and MPPI nodes.',
     license='MIT',
-    entry_points={
-        'console_scripts': [
-            'studio = raceline_studio.app:main',
-        ],
-    },
 )

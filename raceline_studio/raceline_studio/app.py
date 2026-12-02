@@ -24,14 +24,13 @@ from raceline_msgs.srv import UpdateRaceline
 # ═══════════════════════════════════════════════════════════════════════════
 # WORKSPACE PATHS — edit these to match your setup
 # ═══════════════════════════════════════════════════════════════════════════
-PURE_PURSUIT_WAYPOINTS = "~/ros2_ws/roboracer_ws/src/lab5/lab-5-slam-and-pure-pursuit-team5/pure_pursuit/waypoints"
-MPPI_WAYPOINTS         = "~/ros2_ws/roboracer_ws/src/mppi/mppi_bringup/waypoints"
+PURE_PURSUIT_WAYPOINTS = "~/f1tenth_ws/src/lab5/pure_pursuit/waypoints"
+MPPI_WAYPOINTS         = "~/f1tenth_ws/src/hybrid-mppi/mppi/waypoints"
 
-MAPS_DIRS = ["~/ros2_ws/roboracer_ws/src/f1tenth_gym_ros/maps",
-             "~/ros2_ws/roboracer_ws/src/mppi/autodrive_league/maps"]
+MAPS_DIRS = ["~/f1tenth_ws/src/fusion_localizer/maps"]
 
 # Map stem (no extension) that gets floated to the top of the dropdown
-DEFAULT_MAP = "under_map"
+DEFAULT_MAP = "houston1"
 
 # MPPI export endpoint writes here (under the MPPI waypoints root)
 MPPI_EXPORT_SUBDIR = ""
@@ -167,35 +166,22 @@ def _read_meta_header(path):
 def _load_csv(rel_path):
     """Load waypoints CSV → {waypoints, v_min?, v_max?, min_friction?}.
 
-    'mppi/...' paths are Levine 9-col (';' delimited, 3 header lines): extract
-    [x_m, y_m, psi_rad, vx_mps] and rescale vx to a 0-1 ratio using the file's
-    own min/max so the colormap spans red→cyan regardless of absolute speed.
-    The file's min/max vx ALSO populate v_min/v_max in the response so the UI
-    sliders snap to the values that produced the trajectory.
-    If a 10th column is present it's loaded as per-waypoint friction; otherwise
-    friction = NaN (the UI fills it in with current min_friction on display).
-    For pure-pursuit-style 4/5-col files, v_min/v_max are read from a
-    '# v_min=X; v_max=Y' header comment if `_save_csv` wrote one."""
+    MPPI files have one header and four comma-separated columns:
+    x, y, yaw, and speed ratio. Speed bounds are configured separately.
+    Pure-pursuit files may contain Studio metadata in comment headers."""
     full = _resolve(rel_path)
     if rel_path.startswith("mppi/"):
-        wps = np.loadtxt(str(full), delimiter=';', skiprows=3)
-        cols = [1, 2, 3, 5]
-        xy_yaw_v = wps[:, cols]   # x_m, y_m, psi_rad, vx_mps
-        vx = xy_yaw_v[:, 3]
-        vmin, vmax = float(vx.min()), float(vx.max())
-        span = max(vmax - vmin, 1e-6)
-        xy_yaw_v[:, 3] = np.clip((vx - vmin) / span, 0.0, 1.0)
-        # Optional 10th column = friction
-        if wps.shape[1] >= 10:
-            fric = wps[:, 9:10]
-        else:
-            fric = np.full((len(wps), 1), np.nan)
-        out = np.hstack([xy_yaw_v, fric])
-        return {
-            "waypoints": [[float(v) if np.isfinite(v) else None for v in row] for row in out],
-            "v_min": vmin,
-            "v_max": vmax,
-        }
+        with full.open(encoding='utf-8') as f:
+            header = f.readline().strip().replace(' ', '').lower()
+        if header != 'x,y,yaw,speed_ratio':
+            raise ValueError('Expected x,y,yaw,speed_ratio header; convert legacy m/s CSVs first')
+        wps = np.loadtxt(str(full), delimiter=',', skiprows=1, ndmin=2)
+        if wps.shape[1] != 4 or len(wps) < 2 or not np.isfinite(wps).all():
+            raise ValueError('Expected at least two finite x,y,yaw,speed_ratio rows')
+        if np.any((wps[:, 3] < 0) | (wps[:, 3] > 1)):
+            raise ValueError('Speed ratios must be in [0, 1]; convert legacy m/s CSVs first')
+        out = np.hstack([wps, np.full((len(wps), 1), np.nan)])
+        return {"waypoints": _wps_to_json(out)}
     arr = ropt.load_waypoints(str(full))
     meta = _read_meta_header(full)
     return {
@@ -621,11 +607,7 @@ def api_optimize():
 
 @app.route("/api/export-mppi", methods=["POST"])
 def api_export_mppi():
-    """Export the active raceline in Levine 9-column format for the MPPI controller.
-
-    Body: {waypoints: [[x,y,yaw,speed_ratio], ...], v_min, v_max, name, w_tr}
-    Writes to MPPI_WP_DIR/<name>.csv and verifies it parses with the MPPI loader.
-    """
+    """Export x,y,yaw,speed_ratio with one header for hybrid MPPI."""
     body = request.json
     min_friction = body.get("min_friction")
     wps = _wps_from_json(body["waypoints"], min_friction=min_friction)
@@ -634,28 +616,24 @@ def api_export_mppi():
     name = (body.get("name") or "raceline").strip()
     if not name.endswith(".csv"):
         name += ".csv"
-    w_tr = float(body.get("w_tr", 1.0))
 
     try:
-        rows = _to_mppi_rows(wps, v_min, v_max, w_tr_const=w_tr, default_friction=min_friction)
+        rows = wps[:, :4]
+        if len(rows) < 2 or not np.isfinite(rows).all() or np.any((rows[:, 3] < 0) | (rows[:, 3] > 1)):
+            raise ValueError('Expected at least two finite waypoints with speed ratios in [0, 1]')
+        if not np.isfinite(v_min) or not np.isfinite(v_max) or not 0 <= v_min < v_max:
+            raise ValueError('Expected 0 <= v_min < v_max')
+        if Path(name).name != name:
+            raise ValueError('Filename must not contain a directory')
         out_path = MPPI_WP_DIR / name
-        _save_mppi_csv(out_path, rows)
-
-        # Sanity-check: re-load with the exact loader settings the MPPI uses
-        check = np.loadtxt(str(out_path), delimiter=";", skiprows=3)
-        if check.shape != rows.shape or check.shape[1] not in (9, 10):
-            return jsonify({"error": f"Round-trip shape mismatch: got {check.shape}, expected {rows.shape}"}), 500
-
-        return jsonify({
-            "ok": True,
-            "path": str(out_path),
-            "rows": int(rows.shape[0]),
-            "vx_min": float(rows[:, 5].min()),
-            "vx_max": float(rows[:, 5].max()),
-            "kappa_min": float(rows[:, 4].min()),
-            "kappa_max": float(rows[:, 4].max()),
-            "s_total": float(rows[-1, 0] + np.linalg.norm(rows[0, 1:3] - rows[-1, 1:3])),
-        })
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savetxt(out_path, rows, delimiter=',', fmt='%.9f', header='x,y,yaw,speed_ratio', comments='')
+        check = np.loadtxt(str(out_path), delimiter=',', skiprows=1, ndmin=2)
+        if check.shape != rows.shape or not np.allclose(check, rows, atol=1e-8):
+            raise ValueError('CSV round-trip verification failed')
+        speeds = v_min + rows[:, 3] * (v_max - v_min)
+        return jsonify({"ok": True, "path": str(out_path), "rows": len(rows),
+                        "vx_min": float(speeds.min()), "vx_max": float(speeds.max())})
     except Exception as e:
         import traceback
         return jsonify({"error": str(e), "trace": traceback.format_exc()}), 400

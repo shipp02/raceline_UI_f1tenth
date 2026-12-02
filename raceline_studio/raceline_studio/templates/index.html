@@ -178,7 +178,7 @@
         <button class="btn btn-secondary btn-sm flex-1" onclick="applySelectionScale(0.95)">&#8722;5%</button>
         <button class="btn btn-secondary btn-sm flex-1" onclick="applySelectionScale(1.05)">+5%</button>
       </div>
-      <p class="text-xs text-slate-600">Ctrl-drag / Ctrl-click on the map to pick waypoints (e.g. a grippy turn), then scale their speed. Keys: <span class="text-slate-400">]</span> +5%, <span class="text-slate-400">[</span> &#8722;5%. Ratio caps at 1.0 (=v_max); flows into MPPI vx + accel on export.</p>
+      <p class="text-xs text-slate-600">Ctrl-drag / Ctrl-click on the map to pick waypoints (e.g. a grippy turn), then scale their speed. Keys: <span class="text-slate-400">]</span> +5%, <span class="text-slate-400">[</span> &#8722;5%. Ratio caps at 1.0 (=v_max); exported to hybrid MPPI as a speed ratio.</p>
     </div>
     </details>
 
@@ -263,13 +263,14 @@
         <button class="btn btn-secondary w-full" onclick="pushLive('pp')">Push Live → PP</button>
       </div>
       <div class="border-t border-slate-700 pt-3 space-y-2">
-        <p class="text-xs text-slate-400 font-semibold">MPPI (9-col)</p>
+        <p class="text-xs text-slate-400 font-semibold">Hybrid MPPI (4-col speed ratios)</p>
+        <p class="text-xs text-slate-400">Set the controller's raceline_v_min and raceline_v_max to match Studio.</p>
         <input type="text" id="mppi-name" class="w-full bg-slate-800 text-sm rounded px-2 py-1 border border-slate-600" placeholder="filename.csv (for Save As New)">
         <div class="flex gap-2">
           <button class="btn btn-primary flex-1" onclick="saveMppi(false)">Overwrite</button>
           <button class="btn btn-secondary flex-1" onclick="saveMppi(true)">Save As New</button>
         </div>
-        <button class="btn btn-secondary w-full" onclick="pushLive('mppi')">Push Live → MPPI</button>
+        <p class="text-xs text-slate-500">Hybrid MPPI requires a restart to load a saved CSV.</p>
       </div>
     </div>
     </details>
@@ -1248,8 +1249,8 @@ async function saveMppi(asNew) {
   const result = await api('/api/export-mppi', { method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify({waypoints: s.data, v_min, v_max, name, min_friction: getMinFriction()}) });
   if (result.error) { toast('Save failed: ' + result.error, 'error'); return; }
-  s.csvPath = 'mppi/sim/' + name; s.name = name.replace('.csv','');
-  renderSlotBar(); toast(`Saved → ${result.path} (${result.rows} pts, vx ${result.vx_min.toFixed(1)}–${result.vx_max.toFixed(1)} m/s)`); loadCsvList();
+  s.csvPath = 'mppi/' + name; s.name = name.replace('.csv','');
+  renderSlotBar(); toast(`Saved → ${result.path} (${result.rows} pts). Match controller raceline_v_min/max to Studio.`); loadCsvList();
 }
 
 async function pushLive(target) {
