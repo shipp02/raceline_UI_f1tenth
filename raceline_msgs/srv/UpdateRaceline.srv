@@ -2,7 +2,7 @@
 float64[] data # flattened row-major
 uint32 rows
 uint32 cols
-string format # "pure_pursuit" (cols=4) or "mppi" (cols=9)
+string format # "pure_pursuit" (cols=4) or "mppi" (cols=4: x,y,yaw,speed_ratio; legacy cols=9)
 ---
 bool success
 string message

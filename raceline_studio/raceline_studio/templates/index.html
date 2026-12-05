@@ -270,7 +270,7 @@
           <button class="btn btn-primary flex-1" onclick="saveMppi(false)">Overwrite</button>
           <button class="btn btn-secondary flex-1" onclick="saveMppi(true)">Save As New</button>
         </div>
-        <p class="text-xs text-slate-500">Hybrid MPPI requires a restart to load a saved CSV.</p>
+        <button class="btn btn-secondary w-full" onclick="pushLive('mppi')">Push Live → MPPI</button>
       </div>
     </div>
     </details>
@@ -1256,15 +1256,9 @@ async function saveMppi(asNew) {
 async function pushLive(target) {
   const s = slots[activeSlot];
   if (!s) { toast('No raceline in active slot', 'warn'); return; }
-  // Send the same v_min/v_max the export uses, otherwise the server falls
-  // back to its defaults (1.5 / 7.6) and Push Live != Save.
   const body = { target, waypoints: s.data, min_friction: getMinFriction(),
                  v_min: parseFloat(document.getElementById('v_min').value),
                  v_max: parseFloat(document.getElementById('v_max').value) };
-  if (target === 'mppi') {
-    body.v_min = parseFloat(document.getElementById('v_min').value);
-    body.v_max = parseFloat(document.getElementById('v_max').value);
-  }
   const res = await api('/api/push', { method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify(body) });
   if (res.error) { toast(`Push ${target} failed: ${res.error}`, 'error'); return; }

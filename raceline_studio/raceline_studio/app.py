@@ -605,6 +605,17 @@ def api_optimize():
         return jsonify({"error": str(e), "trace": traceback.format_exc()}), 400
 
 
+def _extract_hybrid_mppi_rows(wps):
+    """Extract and validate 4-col [x, y, yaw, speed_ratio] rows for hybrid MPPI."""
+    arr = np.asarray(wps, dtype=float)
+    if arr.ndim != 2 or arr.shape[1] < 4:
+        raise ValueError('Expected at least two finite waypoints with speed ratios in [0, 1]')
+    rows = arr[:, :4]
+    if len(rows) < 2 or not np.isfinite(rows).all() or np.any((rows[:, 3] < 0) | (rows[:, 3] > 1)):
+        raise ValueError('Expected at least two finite waypoints with speed ratios in [0, 1]')
+    return rows
+
+
 @app.route("/api/export-mppi", methods=["POST"])
 def api_export_mppi():
     """Export x,y,yaw,speed_ratio with one header for hybrid MPPI."""
@@ -618,9 +629,7 @@ def api_export_mppi():
         name += ".csv"
 
     try:
-        rows = wps[:, :4]
-        if len(rows) < 2 or not np.isfinite(rows).all() or np.any((rows[:, 3] < 0) | (rows[:, 3] > 1)):
-            raise ValueError('Expected at least two finite waypoints with speed ratios in [0, 1]')
+        rows = _extract_hybrid_mppi_rows(wps)
         if not np.isfinite(v_min) or not np.isfinite(v_max) or not 0 <= v_min < v_max:
             raise ValueError('Expected 0 <= v_min < v_max')
         if Path(name).name != name:
@@ -643,8 +652,9 @@ def api_export_mppi():
 def api_push():
     """Send the active raceline directly to a running node via ROS2 service.
 
-    Body: {target: 'pp'|'mppi', waypoints: [[x,y,yaw,ratio], ...], v_min, v_max}
-    PP target sends 4-col; MPPI target encodes vx using v_min/v_max and sends 9-col.
+    Body: {target: 'pp'|'mppi', waypoints: [[x,y,yaw,ratio], ...], min_friction?}
+    PP target sends pure_pursuit waypoints; MPPI target sends 4-col hybrid MPPI
+    waypoints [x, y, yaw, speed_ratio].
     """
     if STUDIO_NODE is None:
         return jsonify({"error": "ROS node not initialized"}), 500
@@ -653,9 +663,10 @@ def api_push():
     min_friction = body.get("min_friction")
     wps = _wps_from_json(body["waypoints"], min_friction=min_friction)
     if target == "mppi":
-        v_min = float(body.get("v_min", 1.5))
-        v_max = float(body.get("v_max", 7.6))
-        rows = _to_mppi_rows(wps, v_min, v_max, default_friction=min_friction)
+        try:
+            rows = _extract_hybrid_mppi_rows(wps)
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
         client, fmt = STUDIO_NODE.mppi_client, "mppi"
     elif target == "pp":
         rows = wps
